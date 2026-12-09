@@ -30,29 +30,25 @@ for sim_num = 1:Nsimulations
 	sim_name = string("network_", sim_num,".h5")
 
 	if loadnet
-		sim_savepath = string("./networks_trained_", sim_mode, "/")
+		sim_savepath = string("./networks_trained_", stim_mode, "/")
+		sim_savename = string("network_", sim_num, "_", stim_mode, ".h5")
 		fid = h5open(joinpath(sim_savedpath, sim_name), "r")
 		popmembers_old = read(fid["data"]["popmembers"])
 		weights_old = read(fid["data"]["weights"])
 		close(fid)
 
-		times, weights, popmembers, weightsEE, weightsIE, weightsEI = sim(stim, weights_old, popmembers, T)
-		# times, weights, popmembers = sim(stim, weights_old, popmembers, T)
+		times, weights, popmembers, weightsEE, weightsIE, weightsEI = sim(stim, weights_old, popmembers_old, T)
+		# times, weights, popmembers = sim(stim, weights_old, popmembers_old, T)
 	else
-		sim_savepath = string("./networks_trained/")
+		sim_savepath = sim_savedpath
+		sim_savename = sim_name
 		times, weights, popmembers, weightsEE, weightsIE, weightsEI = simnew(stim, T)
 		# times, weights, popmembers = simnew(stim, T)
 	end
 
 	if savenet
 		(!ispath(sim_savepath)) && (mkpath(sim_savepath))
-		if loadnet
-			cd(string("networks_trained_", stim_mode))
-			fid = h5open(string(sim_name, "_", stim_mode, ".h5"), "w")
-		else
-			cd("networks_trained")
-			fid = h5open(sim_name,"w")
-		end
+		fid = h5open(joinpath(sim_savepath, sim_savename), "w")
 		g = create_group(fid,"data")
 		g["popmembers"] = popmembers
 		g["weights"] = weights
@@ -61,7 +57,6 @@ for sim_num = 1:Nsimulations
 		g["weightsIE"] = weightsIE
 		g["times"] = times
 		close(fid)
-		cd("..")
 	end
 end
 

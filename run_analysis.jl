@@ -132,7 +132,16 @@ Plots.plot!(-200:200, crossIE[:, 4, 4])
 ################################################################
 using LaTeXStrings
 using CairoMakie
-using CurveFit
+
+# Least-squares fits (replacements for CurveFit 0.x, whose API was removed in CurveFit 1.x)
+function poly_fit(x, y, n::Int)
+	# Returns coefficients [a₀, a₁, ..., aₙ]; fits on x rescaled to [-1, 1] for numerical stability
+	x0 = (maximum(x) + minimum(x)) / 2
+	s = (maximum(x) - minimum(x)) / 2
+	c = [((xi - x0) / s)^p for xi in x, p in 0:n] \ y
+	return [sum(c[k+1] * binomial(k, p) * (-x0)^(k-p) / s^k for k in p:n) for p in 0:n]
+end
+linear_fit(x, y) = Tuple(poly_fit(x, y, 1))		# (a, b) such that y ≈ a + b*x
 
 # Load data
 activity_type = "stimulation"   # Choose between "stimulation" or "spontaneous"
@@ -261,7 +270,7 @@ for sim_num = 1:Nsims
 
     # Compute the power laws that fit the distributions
     for ipop = 1:Npop
-        members = filter(i->(i>0), popmembers[ipop, :])    			# Get members of excitatory assembly
+        members = filter(i->(i>0), popmembers[:, ipop])    			# Get members of excitatory assembly
         ie_weights[:, ipop, sim_num] .= vec(sum(weights[members, 5000-Ni2+1:5000], dims=1))  # Get sum of all weights projected from each E-assemble to each 2nd ipopulation neuron
         ie_perms[:, ipop, sim_num] .= sortperm(ie_weights[:, ipop, sim_num], rev=true)
         sorted_ie_weights[:, ipop, sim_num] .= ie_weights[round.(Int, ie_perms[:, ipop, sim_num]), ipop, sim_num]

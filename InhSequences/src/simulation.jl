@@ -2,11 +2,12 @@
 # Copyright (C) 2014 Ashok Litwin-Kumar
 # see README for more information
 
-function simnew(stim::Matrix{Float64}, T::Int64)
+function simnew(stim::Matrix{Float64}, T::Int64; init::InitializationParameters=InitializationParameters(), kwargs...)
 	#  Generates new weights and populations with unpotentiated synapses, runs simulation
+	#  Parameter structs can be overridden via keywords (init, neur, syn, plast, simp); defaults reproduce the standard model
 
 	@info "Setting up weights"
-	@unpack Ne, Ni, Ni2, jee0, jei0, jie, ji2e, jii, jii12, jii2, p, pmembership, Nmaxmembers = InitializationParameters()
+	@unpack Ne, Ni, Ni2, jee0, jei0, jie, ji2e, jii, jii12, jii2, ji2i1, p, pmembership, Nmaxmembers = init
 	Ncells::Int64 = Ne + Ni
 
 	# --- Set up weights ---
@@ -22,6 +23,7 @@ function simnew(stim::Matrix{Float64}, T::Int64)
 	@. weights[(Ne+1):Ncells, (Ne+1):Ncells] = jii
 	@. weights[(Ne+1):(Ncells-Ni2), (Ncells-Ni2+1):Ncells] = jii12
 	@. weights[(Ncells-Ni2+1):Ncells, (Ncells-Ni2+1):Ncells] = jii2
+	@. weights[(Ncells-Ni2+1):Ncells, (Ne+1):(Ncells-Ni2)] = ji2i1
 	weights[rand(Ncells, Ncells) .> p] .= 0.
 
 	weights[diagind(weights)] .= 0.
@@ -29,27 +31,32 @@ function simnew(stim::Matrix{Float64}, T::Int64)
 	# --- Populations ---
 	Npop::Int64 = maximum(Int, stim[1, :])	# Number of assemblies
 	popmembers::Matrix{Int64} = zeros(Int, Nmaxmembers, Npop)	# Contains indexes of neurons for each population
-	@simd for pp = 1:Npop
+	for pp = 1:Npop
 		members::Vector{Int64} = findall(rand(Ne) .< pmembership)
 		popmembers[1:length(members), pp] .= members
 	end
-	
-	return sim(stim, weights, popmembers, T)
+
+	return sim(stim, weights, popmembers, T; init=init, kwargs...)
 end
 
 
-function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix{Int64}, T::Int64)
+function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix{Int64}, T::Int64;
+		init::InitializationParameters=InitializationParameters(), neur::NeuronalParameters=NeuronalParameters(),
+		syn::SynapticParameters=SynapticParameters(), plast::PlasticityParameters=PlasticityParameters(),
+		simp::SimulationParameters=SimulationParameters(), progress::Bool=true, plastic_i2::Bool=true)
+	#  plastic_i2=false freezes the I₂➡E (iSTDP₂) and E➡I₂ (eiSTDP) synapses for the whole run (e.g. for evaluation)
 	#  Runs the simulation given weight matrix and populations
 
 	@info "Setting up parameters..."
-	@unpack Ne, Ni, Ni2, Nmaxmembers = InitializationParameters()
-	@unpack taue, taui, vleake, vleaki, deltathe, C, erev, irev = NeuronalParameters()
-	@unpack vth0, ath, tauth, vpeak, vre, taurefrac, aw_adapt, bw_adapt, tauw_adapt = NeuronalParameters()
-	@unpack tauerise, tauedecay, tauirise, tauidecay, rex, rix, jex, jix = SynapticParameters()
-	@unpack jeemin, jeemax, jeimin, jeimax, jiemin , jiemax, jei2min, jei2max = SynapticParameters()
-	@unpack altd, altp, thetaltd, thetaltp, tauu, tauv, taux = PlasticityParameters()
-	@unpack tauy, eta, r0, tau_i, mi, alfa, ilamda, tau_ie, eta_ie, Adep_ie = PlasticityParameters()
-	@unpack dt, dtnormalize, stdpdelay, Nspikes = SimulationParameters()
+	@unpack Ne, Ni, Ni2, Nmaxmembers = init
+	@unpack taue, taui, vleake, vleaki, deltathe, C, erev, irev = neur
+	@unpack vth0, ath, tauth, vpeak, vre, taurefrac, aw_adapt, bw_adapt, tauw_adapt = neur
+	@unpack tauerise, tauedecay, tauirise, tauidecay, rex, rix, jex, jix = syn
+	@unpack jeemin, jeemax, jeimin, jeimax, jiemin , jiemax, jei2min, jei2max = syn
+	@unpack altd, altp, thetaltd, thetaltp, tauu, tauv, taux = plast
+	@unpack tauy, eta, r0, tau_i, mi, alfa, ilamda, tau_ie, eta_ie, Adep_ie = plast
+	@unpack dt, dtnormalize, stdpdelay, Nspikes = simp
+	size(popmembers, 1) == Nmaxmembers || throw(ArgumentError("popmembers must be Nmaxmembers × Npop ($Nmaxmembers × Npop), got $(size(popmembers)); files from older versions may need transposing"))
 
 	# _________________________--- Simulation ---______________________________
 	Ncells::Int64 = Ne + Ni									# Total number of neurons
@@ -96,6 +103,8 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 	spiked::BitVector = falses(Ncells)
 	indx::Int64 = 0.
 	stim_size::Int64 = size(stim)[2]
+	stim_end::Float64 = maximum(stim[3, :])	# End of last stimulation (columns may be in random order)
+	i2plast_end::Float64 = plastic_i2 ? stim_end : -1.	# iSTDP₂ and eiSTDP are active only before this time
 
 	expdist = Exponential()
 
@@ -125,14 +134,14 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 
 	# --- TRACKERS ---
 	tracker_indx::Int64 = 1
-	Npop::Int64 = maximum(Int, stim[1, :])	# Number of assemblies
-	tracker = Tracker(T=T, Ni=Ni, Ni2=Ni2, Npop=Npop, tracker_dt=round(Int, T/1_000))
+	Npop::Int64 = size(popmembers, 2)	# Number of assemblies
+	tracker =Tracker(T=T, Ni=Ni, Ni2=Ni2, Npop=Npop, tracker_dt=round(Int, T/1_000))
 	@unpack tracker_dt , weightsEE, weightsEI, weightsIE = tracker
 	tracker_dt /= dt
 
 	@info "Starting simulation"
 	# --- Begin main simulation loop ---
-	iterSteps = ProgressBar(1:Nsteps)
+	iterSteps = progress ? ProgressBar(1:Nsteps) : (1:Nsteps)
 	@inbounds @fastmath for tt in iterSteps
 		
 		t = dt * tt
@@ -142,7 +151,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 		@. forwardInputsI = 0.
 
 		# Check if we have entered or exited a stimulation period
-		if t < (stim[3, end] + 1)
+		if t < (stim_end + 1)
 			for ss = 1:stim_size
 				if (tprev < stim[2, ss]) && (t >= stim[2, ss])	# Just entered stimulation period
 					ipop = round(Int, stim[1, ss])
@@ -292,7 +301,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 			end	# End, iSTDP₁
 
 			# _____ iSTDP₂ _____
-			if spiked[cc] && (t > stdpdelay) && (t < stim[3, end])
+			if spiked[cc] && (t > stdpdelay) && (t < i2plast_end)
 				if cc <= Ne
 					# Excitatory neuron fired, modify inputs from 2nd i-population
 					for dd = (Ncells - Ni2 + 1):Ncells
@@ -311,7 +320,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 			end # End, iSTDP₂
 
 			#  _____ eiSTDP _____
-			if spiked[cc] && (t > stdpdelay) && (t < stim[3, end])
+			if spiked[cc] && (t > stdpdelay) && (t < i2plast_end)
 				if cc <= Ne
 					# Excitatory neuron fired, modify outputs to 2nd i-population
 					for dd = (Ncells-Ni2+1):Ncells
@@ -336,7 +345,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 
 			# ___________ vSTDP ___________
 			# vSTDP, LTD component
-			if spiked[cc] && (t > stdpdelay) && (cc < Ne)
+			if spiked[cc] && (t > stdpdelay) && (cc <= Ne)
 				for dd = 1:Ne 	# Depress weights from cc to dd
 					(weights[cc, dd] == 0.) && (continue)
 					if u_vstdp[dd] > thetaltd
@@ -347,7 +356,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 			end  # End, LTD
 
 			# vSTDP, LTP component
-			if (t > stdpdelay) && (cc < Ne) && (v[cc] > thetaltp) && (v_vstdp[cc] > thetaltd)
+			if (t > stdpdelay) && (cc <= Ne) &&(v[cc] > thetaltp) && (v_vstdp[cc] > thetaltd)
 				for dd = 1:Ne
 					(weights[dd, cc] == 0.) && (continue)
 					weights[dd, cc] += dt * altp * x_vstdp[dd] * (v[cc] - thetaltp) * (v_vstdp[cc] - thetaltd)
@@ -363,14 +372,14 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 		if mod(tt-1, tracker_dt) == 0
 			for ipop = 1:Npop
 				pmembers = filter(i->i>0, popmembers[:, ipop])
-				for iipop = 1:Npop					
-					ppmembers = filter(i->i>0, popmembers[:, ipop])
-					weightsEE[iipop, ipop, tracker_indx] = sum(weights[ppmembers, pmembers])
+				for iipop = 1:Npop
+					ppmembers = filter(i->i>0, popmembers[:, iipop])
+					weightsEE[iipop, ipop, tracker_indx] = sum(@view weights[ppmembers, pmembers])
 				end
 				for cc = 1:Ni
-					weightsIE[cc, ipop, tracker_indx] = sum(weights[cc+Ne, pmembers])
+					weightsIE[cc, ipop, tracker_indx] = sum(@view weights[cc+Ne, pmembers])
 					if cc > (Ni - Ni2)
-						weightsEI[(cc-(Ni-Ni2)), ipop, tracker_indx] = sum(weights[pmembers, (cc+Ne)])
+						weightsEI[(cc-(Ni-Ni2)), ipop, tracker_indx] = sum(@view weights[pmembers, (cc+Ne)])
 					end
 				end
 			end

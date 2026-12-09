@@ -7,9 +7,10 @@
 	jei0::Float64 = 48.7    	# Initial I➡E strength (pF)
 	jie::Float64 = 1.27 	    # Initial E➡I1 strength (pF)
 	ji2e::Float64 = 1.27#1.52 	    # Initial E➡I2 strength (pF)
-	jii::Float64 = 16.2 	    # I1➡I1 & I2➡I1 strength (not plastic; pF)
+	jii::Float64 = 16.2 	    # I1➡I1 strength (not plastic; pF)
 	jii12::Float64 = 24.3	    # I1➡I2 strength (not plastic; pF)
 	jii2::Float64 = 30#32.4	    # I2➡I2 strength (not plastic; pF)
+	ji2i1::Float64 = 16.2	    # I2➡I1 strength (not plastic; pF; previously tied to jii)
 	p::Float64 = 0.2		    # Connection probability
 	pmembership::Float64 = .05  # Probability of a neuron to belong to any assembly
 	Nmaxmembers::Int64 = 300  	# Maximum number of neurons in a population (to set size of matrix)
@@ -94,7 +95,7 @@ end
 	Ni2::Int64
 	Npop::Int64
 	tracker_dt::Float64
-	Nsteps::Int64 = round(Int, T/tracker_dt)
+	Nsteps::Int64 = ceil(Int, T/tracker_dt)
 	weightsEE::Array{Float64, 3} = zeros(Npop, Npop, Nsteps)	# E-to-E
 	weightsEI::Array{Float64, 3} = zeros(Ni2, Npop, Nsteps)		# E-to-I2
 	weightsIE::Array{Float64, 3} = zeros(Ni, Npop, Nsteps)		# I-to-E

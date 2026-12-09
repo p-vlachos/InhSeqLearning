@@ -63,7 +63,7 @@ function makeStimSeq_brief(T::Int64; Npop::Int64=20, stim_rate::Float64=8., seq_
 	stim[:, 1] = [Npop, 0., 0., 0.]		# This is to ensure that the maximum number of assemblies is known by the sim
 	stim[:, 2] = [1., stim_delay, stim_delay+stim_duration, stim_rate]
 	for ipop = 3:Ntotal
-		stim[1, ipop] = mod(stim[ipop-1, 1] + seq_len, Nstim)
+		stim[1, ipop] = mod(stim[1, ipop-1] + seq_len - 1, Nstim) + 1
 		stim[2, ipop] = stim[2, ipop-1] + stim_interval
 		stim[3, ipop] = stim[2, ipop] + stim_duration
 		stim[4, ipop] = stim_rate
@@ -102,9 +102,9 @@ end
 function gaussian_fun(interval::AbstractVector; t0::Float64, sigma::Float64=5.)
     rate::Vector{Float64} = zeros(length(interval))
     sum::Float64 = 0.
-    for t = 1:length(interval)
-        rate[t] = exp(-0.5 * ((t - t0) / sigma)^2)
-        sum += rate[t]
+    for (ii, t) in enumerate(interval)
+        rate[ii] = exp(-0.5 * ((t - t0) / sigma)^2)
+        sum += rate[ii]
     end
     return rate ./= sum  # Normalize
 end

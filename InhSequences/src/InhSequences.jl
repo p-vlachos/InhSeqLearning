@@ -1,5 +1,4 @@
 module InhSequences
-    using Revise
     using UnPack
     using Random
     using Parameters
@@ -15,5 +14,5 @@ module InhSequences
     export simnew, sim
     export makeStim, makeStimSeq, makeStimSeq_brief
     export findI2populations, convolveSpikes, getPopulationRates
-    export NeuronalParams, SynapticParams, PlasticityParams
+    export InitializationParameters, NeuronalParameters, SynapticParameters, PlasticityParameters, SimulationParameters
 end # module InhSequences
