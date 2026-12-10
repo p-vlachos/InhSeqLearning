@@ -4,4 +4,5 @@
 /networks_trained_spontaneous
 /networks_trained_stimulation
 *.h5
-/sweep/logs
+/data
+submitted/*.out

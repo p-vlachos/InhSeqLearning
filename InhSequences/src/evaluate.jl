@@ -1,8 +1,7 @@
-# Evaluation metrics for trained networks (used by the parameter sweep).
+# Evaluation metrics for trained networks (Q as in the thesis, evoked replay, structure, rates).
 # Conventions: popmembers is Nmaxmembers × Npop; sequences are contiguous blocks of `seq_len` assemblies
 # (assemblies 1-4 = sequence A, 5-8 = B, ...), as produced by makeStimSeq.
 
-using Statistics
 
 members(popmembers, ipop) = filter(>(0), popmembers[:, ipop])
 
@@ -130,4 +129,38 @@ function population_rates(times, popmembers, T; Ne::Int, Ni2::Int)
 	erest = setdiff(1:Ne, emem)
 	return (rate_Emem=mean(nsp[emem]), rate_Erest=mean(nsp[erest]),
 		rate_I1=mean(nsp[(Ne+1):(Ncells-Ni2)]), rate_I2=mean(nsp[(Ncells-Ni2+1):Ncells]))
+end
+
+"""Evaluates a trained network: Teval ms of spontaneous activity and Teval ms with brief stimulation of the
+first assembly of each sequence, both with iSTDP₂/eiSTDP frozen. Returns (metrics, times_spont, times_evoked, stim_evoked).
+Q, pseq, DD: thesis measure (any dominant assembly); *_thr3: only assemblies above 3 Hz count as active."""
+function evaluateNetwork(weights, popmembers; init::InitializationParameters, Teval::Int=50_000, seed::Int=1)
+	@unpack Ne, Ni2 = init
+	simp = SimulationParameters(Nspikes=ceil(Int, Teval / 1000 * 100))		# Up to 100 Hz per neuron
+	Random.seed!(seed + 10_000)
+	times_sp, _ = sim(zeros(4, 20), copy(weights), popmembers, Teval; init=init, simp=simp, plastic_i2=false, progress=false)
+	Random.seed!(seed + 20_000)
+	stim_ev = makeStimSeq_brief(Teval)
+	times_ev, _ = sim(stim_ev, copy(weights), popmembers, Teval; init=init, simp=simp, plastic_i2=false, progress=false)
+
+	Npop = size(popmembers, 2)
+	egroups = [members(popmembers, ii) for ii = 1:Npop]
+	rates_sp = group_rates(times_sp, egroups, Teval)
+	metrics = Dict{String, Any}()
+	for (tag, lowlim) in (("", 0.), ("_thr3", 3.))
+		Q, pseq, DD, Nact = calculateQ(dominant(rates_sp; lowlim=lowlim))
+		metrics["Q$tag"] = Q
+		metrics["pseq$tag"] = pseq
+		metrics["DD$tag"] = DD
+		metrics["Nact_silent$tag"] = count(==(0), Nact)		# Assemblies never active
+	end
+	metrics["evoked_progress"], metrics["evoked_full"] = evoked_replay(dominant(group_rates(times_ev, egroups, Teval); lowlim=3.), stim_ev)
+	i2groups = find_i2_groups(weights, popmembers; Ni2=Ni2)
+	for (k, v) in pairs(structure_metrics(weights, popmembers, i2groups; Ne=Ne, Ni2=Ni2))
+		metrics[string(k)] = v
+	end
+	for (k, v) in pairs(population_rates(times_sp, popmembers, Teval; Ne=Ne, Ni2=Ni2))
+		metrics[string(k)] = v
+	end
+	return metrics, times_sp, times_ev, stim_ev
 end
