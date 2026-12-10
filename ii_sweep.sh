@@ -11,7 +11,7 @@
 ###   I→I sweep: each array task trains + evaluates one       ###
 ###   network (run_network.jl) with one set of I→I strengths  ###
 #################################################################
-# Submit from this folder:  cd submitted && sbatch ii_sweep.sh
+# Copy this file into your submitted folder, set PROJECT below, then: sbatch ii_sweep.sh
 # Task 0, 1: current defaults (seeds 1, 2; seed-to-seed variability)
 # Tasks 2-19: Latin hypercube over I1→I2 12-45, I2→I2 10-50, I2→I1 4-32, I1→I1 8-30 pF (seed 1 for all)
 #            index:  0    1    2    3    4    5    6    7    8    9    10   11   12   13   14   15   16   17   18   19
@@ -26,5 +26,7 @@ export JII12=${jii12_all[$i]} JII2=${jii2_all[$i]} JI2I1=${ji2i1_all[$i]} JII=${
 export DESCR=ii_sweep
 export JULIA_NUM_THREADS=1
 
-cd "$SLURM_SUBMIT_DIR/.."
+PROJECT=$HOME/InhSeqLearning              # Where InhSeqLearning is on the cluster (edit if different)
+
+cd "$PROJECT"
 julia --project=. run_network.jl

@@ -5,4 +5,4 @@
 /networks_trained_stimulation
 *.h5
 /data
-submitted/*.out
+
