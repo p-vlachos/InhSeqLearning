@@ -26,7 +26,7 @@ export JII12=${jii12_all[$i]} JII2=${jii2_all[$i]} JI2I1=${ji2i1_all[$i]} JII=${
 export DESCR=ii_sweep
 export JULIA_NUM_THREADS=1
 
-PROJECT=$HOME/InhSeqLearning              # Where InhSeqLearning is on the cluster (edit if different)
+PROJECT=/home/autolearn/vlachos/projects/InhSeqLearning
 
 cd "$PROJECT"
 julia --project=. run_network.jl
