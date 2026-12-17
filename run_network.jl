@@ -11,11 +11,14 @@ using Random
 # Settings come from environment variables (set them in the .sh file), e.g.
 #   JII12=30 JII2=20 JI2I1=10 JII=16.2 SEED=1 julia --project=. run_network.jl
 # I→I strengths not given keep the defaults of InitializationParameters()
+# Optional: plasticity windows per rule during training (always / never / training / after / stim / rest; see `sim`),
+#   VSTDP (E→E), ISTDP1 (I1→E), ISTDP2 (I2→E), EISTDP (E→I2); EVAL_FROZEN=true freezes all plasticity during evaluation.
+#   They appear in the parameters (and the file name) only when set.
 parse_float(key, default) = parse(Float64, get(ENV, key, string(default)))
 parse_int(key, default) = parse(Int, get(ENV, key, string(default)))
 
 defaults = InitializationParameters()
-env_params = Dict(
+env_params = Dict{String, Any}(
         "jii"         => parse_float("JII", defaults.jii),         # I1→I1 (pF)
         "jii12"       => parse_float("JII12", defaults.jii12),     # I1→I2 (pF)
         "jii2"        => parse_float("JII2", defaults.jii2),       # I2→I2 (pF)
@@ -24,22 +27,29 @@ env_params = Dict(
         "T"           => parse_int("T", 1_500_000),                # Training: stimulation, then spontaneous activity (ms)
         "Teval"       => parse_int("TEVAL", 50_000),               # Each evaluation run (spontaneous / evoked; ms)
 )
+window_keys = ("VSTDP" => :vstdp, "ISTDP1" => :istdp1, "ISTDP2" => :istdp2, "EISTDP" => :eistdp)
+windows = NamedTuple(rule => Symbol(ENV[key]) for (key, rule) in window_keys if haskey(ENV, key))
+for (key, rule) in window_keys
+    haskey(ENV, key) && (env_params[lowercase(key)] = ENV[key])
+end
+eval_frozen = lowercase(get(ENV, "EVAL_FROZEN", "false")) in ("true", "1", "yes")
+haskey(ENV, "EVAL_FROZEN") && (env_params["eval_frozen"] = eval_frozen)
 descr = get(ENV, "DESCR", "ii_sweep")
 random_seed, T, Teval = env_params["random_seed"], env_params["T"], env_params["Teval"]
 init = InitializationParameters(jii=env_params["jii"], jii12=env_params["jii12"], jii2=env_params["jii2"], ji2i1=env_params["ji2i1"])
 
-@info "InhSeq simulation '$descr'" random_seed T Teval init.jii init.jii12 init.jii2 init.ji2i1
+@info "InhSeq simulation '$descr'" random_seed T Teval init.jii init.jii12 init.jii2 init.ji2i1 windows eval_frozen
 
 # --- Training ---
 t_start = time()
 Random.seed!(random_seed)
 stim = makeStimSeq(5, 20, seq_len=4)
 # Spike times are not stored during training (Nspikes=1): ~1.3 GB per run instead of several GB
-_, weights, popmembers, weightsEE, weightsIE, weightsEI = simnew(stim, T; init=init, simp=SimulationParameters(Nspikes=1), progress=false)
+_, weights, popmembers, weightsEE, weightsIE, weightsEI = simnew(stim, T; init=init, simp=SimulationParameters(Nspikes=1), windows=windows, progress=false)
 @info "Training finished in $(round((time() - t_start) / 60, digits=1)) min"
 
-# --- Evaluation (spontaneous + evoked, iSTDP₂/eiSTDP frozen) ---
-metrics, times_sp, times_ev, stim_ev = evaluateNetwork(weights, popmembers; init=init, Teval=Teval, seed=random_seed)
+# --- Evaluation (spontaneous + evoked; iSTDP₂/eiSTDP frozen, or all plasticity with EVAL_FROZEN=true) ---
+metrics, times_sp, times_ev, stim_ev = evaluateNetwork(weights, popmembers; init=init, Teval=Teval, seed=random_seed, frozen=eval_frozen)
 @info "Q = $(round(metrics["Q"], digits=3)), Q (3 Hz) = $(round(metrics["Q_thr3"], digits=3)), evoked replay = $(round(metrics["evoked_progress"], digits=3))"
 
 # --- Save ---

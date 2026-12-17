@@ -43,11 +43,34 @@ end
 function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix{Int64}, T::Int64;
 		init::InitializationParameters=InitializationParameters(), neur::NeuronalParameters=NeuronalParameters(),
 		syn::SynapticParameters=SynapticParameters(), plast::PlasticityParameters=PlasticityParameters(),
-		simp::SimulationParameters=SimulationParameters(), progress::Bool=true, plastic_i2::Bool=true)
-	#  plastic_i2=false freezes the I₂➡E (iSTDP₂) and E➡I₂ (eiSTDP) synapses for the whole run (e.g. for evaluation)
+		simp::SimulationParameters=SimulationParameters(), progress::Bool=true, plastic_i2::Bool=true,
+		windows::NamedTuple=(;), ext_scale::NamedTuple=(;), waves::Vector=NamedTuple[])
 	#  Runs the simulation given weight matrix and populations
+	#  plastic_i2=false freezes the I₂➡E (iSTDP₂) and E➡I₂ (eiSTDP) synapses for the whole run (e.g. for evaluation)
+	#  windows: when each plasticity rule is active (always only after stdpdelay), e.g. (vstdp=:stim, istdp2=:never)
+	#      :always   whole run                          :never    frozen (its synaptic normalization is off as well)
+	#      :training before the end of the last stimulus  :after    after the end of the last stimulus
+	#      :stim     while any stimulus is on            :rest     between stimuli (no stimulus on, before the end of the last one)
+	#      Defaults: vstdp=:always, istdp1=:always, istdp2=:training, eistdp=:training (the standard model)
+	#  ext_scale: factors on the external Poisson rate of each population, e.g. (E=0.9, I1=1.2, I2=1.)
+	#  waves: transient extra external input, a vector of (t0, sigma, amp, sweep, target) named tuples
+	#      Each cell of `target` (:E, :I1, :I2, :I or :all) receives amp × exp(-(t - t0 - delay)² / 2σ²) extra rate (kHz),
+	#      delay going linearly from 0 to `sweep` (ms) over the cells in index order (unrelated to the assemblies);
+	#      sweep = 0: synchronous pulse. Updated every 1 ms.
 
 	@info "Setting up parameters..."
+	# Plasticity windows
+	modes = (:always, :never, :training, :after, :stim, :rest)
+	win = merge((vstdp=:always, istdp1=:always, istdp2=:training, eistdp=:training), windows)
+	plastic_i2 || (win = merge(win, (istdp2=:never, eistdp=:never)))
+	for (rule, mode) in pairs(win)
+		(rule in (:vstdp, :istdp1, :istdp2, :eistdp)) || throw(ArgumentError("unknown plasticity rule $rule"))
+		(mode in modes) || throw(ArgumentError("unknown window $mode for $rule (use one of $modes)"))
+	end
+	scale = merge((E=1., I1=1., I2=1.), ext_scale)
+	all(k -> k in (:E, :I1, :I2), keys(scale)) || throw(ArgumentError("ext_scale keys must be E, I1, I2"))
+	# E needs some external input: stimuli are added to it and its next input time is only drawn at the start
+	(scale.E > 0) && (scale.I1 >= 0) && (scale.I2 >= 0) || throw(ArgumentError("ext_scale: E must be > 0, I1 and I2 ≥ 0"))
 	@unpack Ne, Ni, Ni2, Nmaxmembers = init
 	@unpack taue, taui, vleake, vleaki, deltathe, C, erev, irev = neur
 	@unpack vth0, ath, tauth, vpeak, vre, taurefrac, aw_adapt, bw_adapt, tauw_adapt = neur
@@ -104,7 +127,26 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 	indx::Int64 = 0.
 	stim_size::Int64 = size(stim)[2]
 	stim_end::Float64 = maximum(stim[3, :])	# End of last stimulation (columns may be in random order)
-	i2plast_end::Float64 = plastic_i2 ? stim_end : -1.	# iSTDP₂ and eiSTDP are active only before this time
+	nstim_on::Int64 = 0						# Number of stimuli currently on (for the :stim / :rest windows)
+	# Plasticity flags, updated every step; normalization of E➡E / E➡I₂ only if vSTDP / eiSTDP is not frozen
+	on_vstdp::Bool = false
+	on_istdp1::Bool = false
+	on_istdp2::Bool = false
+	on_eistdp::Bool = false
+	norm_ee::Bool = (win.vstdp != :never)
+	norm_ie::Bool = (win.eistdp != :never)
+	windowOn(mode, t, nstim_on) = (t > stdpdelay) && ((mode == :always) || ((mode == :training) && (t < stim_end)) ||
+		((mode == :after) && (t >= stim_end)) || ((mode == :stim) && (nstim_on > 0)) || ((mode == :rest) && (nstim_on == 0) && (t < stim_end)))
+
+	# Transient input waves: extra rate per cell (kHz), recomputed every 1 ms while a wave is near
+	rwave::Vector{Float64} = zeros(Ncells)
+	wave_cells = Dict(:E => 1:Ne, :I1 => (Ne+1):(Ncells-Ni2), :I2 => (Ncells-Ni2+1):Ncells, :I => (Ne+1):Ncells, :all => 1:Ncells)
+	for w in waves
+		(w.target in keys(wave_cells)) || throw(ArgumentError("wave target must be one of $(keys(wave_cells))"))
+		(w.sigma > 0) || throw(ArgumentError("wave sigma must be > 0"))
+	end
+	wave_on::Bool = false
+	iwave::Int64 = round(Int, 1. / dt)		# Update interval of the wave input (steps)
 
 	expdist = Exponential()
 
@@ -112,7 +154,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 	for cc = 1:Ncells
 		v[cc] = vre + (vth0 - vre) * rand()
 		if cc <= Ne
-			rx[cc] = rex
+			rx[cc] = rex * scale.E
 			nextx[cc] = rand(expdist) / rx[cc]
 			# Calculate normalization parameters
 			@simd for dd = 1:Ne
@@ -120,7 +162,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 				(weights[dd, cc] > 0.) && (Nee[cc] += 1)
 			end
 		else
-			rx[cc] = rix
+			rx[cc] = rix * ((cc > Ncells-Ni2) ? scale.I2 : scale.I1)
 			nextx[cc] = rand(expdist) / rx[cc]
 			if cc > Ncells-Ni2
 				indx = round(Int, cc-Ncells+Ni2)
@@ -158,19 +200,49 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 					@simd for ii = 1:Nmaxmembers
 						(popmembers[ii, ipop] != 0) && (rx[popmembers[ii, ipop]] += stim[4, ss])	# Add external drive
 					end
+					nstim_on += 1
 				end
 				if (tprev < stim[3, ss]) && (t >= stim[3, ss]) 	# Just exited stimulation period
 					ipop = round(Int, stim[1, ss])
 					@simd for ii = 1:Nmaxmembers
 						(popmembers[ii, ipop] != 0) && (rx[popmembers[ii, ipop]] -= stim[4, ss])	# Subtract external drive
 					end
+					nstim_on -= 1
 				end
 			end
 		end	# End loop over stimuli
 
+		# Which plasticity rules are active in this step
+		on_vstdp = windowOn(win.vstdp, t, nstim_on)
+		on_istdp1 = windowOn(win.istdp1, t, nstim_on)
+		on_istdp2 = windowOn(win.istdp2, t, nstim_on)
+		on_eistdp = windowOn(win.eistdp, t, nstim_on)
+
+		# Transient input waves (every 1 ms while any wave is within 4σ): extra rate per cell
+		if !isempty(waves) && (mod(tt - 1, iwave) == 0)
+			near = any(w -> (t > w.t0 - 4w.sigma) && (t < w.t0 + w.sweep + 4w.sigma), waves)
+			if near || wave_on
+				fill!(rwave, 0.)
+				for w in waves
+					cells = wave_cells[w.target]
+					ncell = length(cells)
+					for (k, cc) in enumerate(cells)
+						delay = (ncell > 1) ? w.sweep * (k - 1) / (ncell - 1) : 0.
+						rwave[cc] += w.amp * exp(-(t - w.t0 - delay)^2 / (2 * w.sigma^2))
+					end
+				end
+				# The rate changed: redraw the next external input (exact for a Poisson process, which is memoryless)
+				for cc = 1:Ncells
+					nextx[cc] = t + rand(expdist) / (rx[cc] + rwave[cc])
+				end
+				wave_on = near
+			end
+		end
+
 		# Synaptic normalization
 		if mod(tt, inormalize) == 0
 			for cc = 1:Ne
+				norm_ee || break
 				sumwee = 0.
 				@simd for dd = 1:Ne
 					sumwee += weights[dd, cc]
@@ -187,6 +259,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 				end
 			end
 			for cc = (Ncells-Ni2+1):Ncells
+				norm_ie || break
 				indx = cc - Ncells + Ni2
 				sumwie = 0.
 				@simd for dd = 1:Ne
@@ -212,7 +285,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 			trace_expDecay[cc] -= dt * trace_expDecay[cc] / tau_i
 
 			while(t > nextx[cc]) 	# External input
-				nextx[cc] += rand(expdist) / rx[cc]
+				nextx[cc] += rand(expdist) / (rx[cc] + rwave[cc])
 				cc <= Ne ? forwardInputsEPrev[cc] += jex : forwardInputsEPrev[cc] += jix
 			end
 
@@ -278,7 +351,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 
 			# ________________________ Plasticity Rules ________________________
 			# _____ iSTDP₁ _____
-			if spiked[cc] && (t > stdpdelay)
+			if spiked[cc] && on_istdp1
 				if cc <= Ne
 					# Excitatory neuron fired, modify inputs from 1st i-population
 					for dd = (Ne+1):(Ncells-Ni2)
@@ -301,7 +374,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 			end	# End, iSTDP₁
 
 			# _____ iSTDP₂ _____
-			if spiked[cc] && (t > stdpdelay) && (t < i2plast_end)
+			if spiked[cc] && on_istdp2
 				if cc <= Ne
 					# Excitatory neuron fired, modify inputs from 2nd i-population
 					for dd = (Ncells - Ni2 + 1):Ncells
@@ -320,7 +393,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 			end # End, iSTDP₂
 
 			#  _____ eiSTDP _____
-			if spiked[cc] && (t > stdpdelay) && (t < i2plast_end)
+			if spiked[cc] && on_eistdp
 				if cc <= Ne
 					# Excitatory neuron fired, modify outputs to 2nd i-population
 					for dd = (Ncells-Ni2+1):Ncells
@@ -345,7 +418,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 
 			# ___________ vSTDP ___________
 			# vSTDP, LTD component
-			if spiked[cc] && (t > stdpdelay) && (cc <= Ne)
+			if spiked[cc] && on_vstdp && (cc <= Ne)
 				for dd = 1:Ne 	# Depress weights from cc to dd
 					(weights[cc, dd] == 0.) && (continue)
 					if u_vstdp[dd] > thetaltd
@@ -356,7 +429,7 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 			end  # End, LTD
 
 			# vSTDP, LTP component
-			if (t > stdpdelay) && (cc <= Ne) &&(v[cc] > thetaltp) && (v_vstdp[cc] > thetaltd)
+			if on_vstdp && (cc <= Ne) && (v[cc] > thetaltp) && (v_vstdp[cc] > thetaltd)
 				for dd = 1:Ne
 					(weights[dd, cc] == 0.) && (continue)
 					weights[dd, cc] += dt * altp * x_vstdp[dd] * (v[cc] - thetaltp) * (v_vstdp[cc] - thetaltd)

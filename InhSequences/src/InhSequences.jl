@@ -15,6 +15,6 @@ module InhSequences
     export simnew, sim
     export makeStim, makeStimSeq, makeStimSeq_brief
     export findI2populations, convolveSpikes, getPopulationRates
-    export evaluateNetwork
+    export evaluateNetwork, makeWaves, structure_summary, FROZEN
     export InitializationParameters, NeuronalParameters, SynapticParameters, PlasticityParameters, SimulationParameters
 end # module InhSequences

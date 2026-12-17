@@ -131,36 +131,142 @@ function population_rates(times, popmembers, T; Ne::Int, Ni2::Int)
 		rate_I1=mean(nsp[(Ne+1):(Ncells-Ni2)]), rate_I2=mean(nsp[(Ncells-Ni2+1):Ncells]))
 end
 
-"""Evaluates a trained network: Teval ms of spontaneous activity and Teval ms with brief stimulation of the
-first assembly of each sequence, both with iSTDP₂/eiSTDP frozen. Returns (metrics, times_spont, times_evoked, stim_evoked).
-Q, pseq, DD: thesis measure (any dominant assembly); *_thr3: only assemblies above 3 Hz count as active."""
-function evaluateNetwork(weights, popmembers; init::InitializationParameters, Teval::Int=50_000, seed::Int=1)
-	@unpack Ne, Ni2 = init
-	simp = SimulationParameters(Nspikes=ceil(Int, Teval / 1000 * 100))		# Up to 100 Hz per neuron
-	Random.seed!(seed + 10_000)
-	times_sp, _ = sim(zeros(4, 20), copy(weights), popmembers, Teval; init=init, simp=simp, plastic_i2=false, progress=false)
-	Random.seed!(seed + 20_000)
-	stim_ev = makeStimSeq_brief(Teval)
-	times_ev, _ = sim(stim_ev, copy(weights), popmembers, Teval; init=init, simp=simp, plastic_i2=false, progress=false)
+# All plasticity rules (and their normalizations) off: the weights stay exactly as they are
+const FROZEN = (vstdp=:never, istdp1=:never, istdp2=:never, eistdp=:never)
 
-	Npop = size(popmembers, 2)
-	egroups = [members(popmembers, ii) for ii = 1:Npop]
-	rates_sp = group_rates(times_sp, egroups, Teval)
+"""Q, p_seq, DD (thesis measure; *_thr3: only assemblies above 3 Hz count as active) and population rates
+of a spontaneous-activity run."""
+function spontaneousMetrics(times, popmembers, T; Ne::Int, Ni2::Int)
+	egroups = [members(popmembers, ii) for ii = 1:size(popmembers, 2)]
+	rates = group_rates(times, egroups, T)
 	metrics = Dict{String, Any}()
 	for (tag, lowlim) in (("", 0.), ("_thr3", 3.))
-		Q, pseq, DD, Nact = calculateQ(dominant(rates_sp; lowlim=lowlim))
+		Q, pseq, DD, Nact = calculateQ(dominant(rates; lowlim=lowlim))
 		metrics["Q$tag"] = Q
 		metrics["pseq$tag"] = pseq
 		metrics["DD$tag"] = DD
 		metrics["Nact_silent$tag"] = count(==(0), Nact)		# Assemblies never active
 	end
-	metrics["evoked_progress"], metrics["evoked_full"] = evoked_replay(dominant(group_rates(times_ev, egroups, Teval); lowlim=3.), stim_ev)
+	for (k, v) in pairs(population_rates(times, popmembers, T; Ne=Ne, Ni2=Ni2))
+		metrics[string(k)] = v
+	end
+	return metrics
+end
+
+"""Regular input waves (see `sim`): one every `interval` ms from `start` until T - 500 ms."""
+makeWaves(T; start=1_000., interval=1_000., amp=4., sigma=10., sweep=50., target=:E) =
+	[(t0=t0, sigma=Float64(sigma), amp=Float64(amp), sweep=Float64(sweep), target=target) for t0 in start:interval:(T - 500.)]
+
+"""Longest in-order chain within one sequence (a, a+1, a+2, … of the same sequence) in a list of assemblies.
+Returns (length, sequence, starts at the sequence's first assembly)."""
+function longestChain(list; seq_len=4)
+	best, bseq, bfirst = 0, 0, false
+	k = 1
+	while k <= length(list)
+		len = 1
+		while (k + len <= length(list)) && (list[k+len] == list[k+len-1] + 1) && (cld(list[k+len], seq_len) == cld(list[k], seq_len))
+			len += 1
+		end
+		if len > best
+			best, bseq, bfirst = len, cld(list[k], seq_len), (mod(list[k], seq_len) == 1)
+		end
+		k += len
+	end
+	return best, bseq, bfirst
+end
+
+"""Sequential activity after each wave: the longest in-order chain within one sequence among the assemblies that dominate
+(above 3 Hz) in [t0, t0 + sweep + window). The same is measured at control times halfway between waves (chance level).
+Returns metrics: mean chain length, fraction of chains of ≥3 and of 4 assemblies, and how often each sequence won."""
+function wave_replay(dom, waves; window=300., seq_len=4, Nseq=5)
+	metrics = Dict{String, Any}()
+	interval = (length(waves) > 1) ? waves[2].t0 - waves[1].t0 : 1_000.
+	for (tag, offset) in (("wave", 0.), ("control", interval / 2))
+		lens, seqs = Int[], Int[]
+		for w in waves
+			a = ceil(Int, w.t0 + offset)
+			b = min(length(dom), floor(Int, w.t0 + offset + w.sweep + window))
+			(a < 1 || a > b) && continue
+			list = Int[]
+			for x in @view dom[a:b]
+				(x > 0) && (isempty(list) || list[end] != x) && push!(list, x)
+			end
+			len, sq, _ = longestChain(list; seq_len=seq_len)
+			push!(lens, len); push!(seqs, sq)
+		end
+		metrics["$(tag)_chain_mean"] = isempty(lens) ? NaN : mean(lens)
+		metrics["$(tag)_chain3"] = isempty(lens) ? NaN : mean(lens .>= 3)
+		metrics["$(tag)_chain4"] = isempty(lens) ? NaN : mean(lens .>= seq_len)
+		for sq = 1:Nseq		# Which sequence produced the chain (chains of ≥ 3 only)
+			metrics["$(tag)_seq$(sq)"] = count(i -> (lens[i] >= 3) && (seqs[i] == sq), eachindex(lens))
+		end
+	end
+	return metrics
+end
+
+"""Mean weights at the assembly level (existing synapses): E→E within/next/other, E→I₂ group own/next/other,
+I₂ group→E previous/own/next/other, I₁→assembly. I₂ groups: the I₂ cells most targeted by each assembly."""
+function structure_summary(weights, popmembers; Ne::Int, Ni2::Int, seq_len=4)
+	Ncells = size(weights, 1)
+	Npop = size(popmembers, 2)
+	asm = [members(popmembers, k) for k = 1:Npop]
+	grp = find_i2_groups(weights, popmembers; Ni2=Ni2)
+	I1 = (Ne+1):(Ncells-Ni2)
+	mw(pre, post) = (w = @view weights[pre, post]; mean(w[w .> 0]))
+	rel(i, j) = (i == j) ? "own" : ((j == i + 1) && (i % seq_len != 0)) ? "next" : ((j == i - 1) && (j % seq_len != 0)) ? "prev" : "other"
+	acc = Dict{String, Vector{Float64}}()
+	for i = 1:Npop, j = 1:Npop
+		r = rel(i, j)
+		push!(get!(acc, "EE_" * (r == "prev" ? "other" : r), Float64[]), mw(asm[i], asm[j]))
+		push!(get!(acc, "EI2_" * (r == "prev" ? "other" : r), Float64[]), mw(asm[i], grp[:, j]))
+		push!(get!(acc, "I2E_" * r, Float64[]), mw(grp[:, i], asm[j]))
+	end
+	out = Dict{String, Any}(k => mean(v) for (k, v) in acc)
+	out["I1E_mean"] = mean(mw(I1, asm[j]) for j = 1:Npop)
+	return out
+end
+
+"""Evaluates a trained network: Teval ms of spontaneous activity and Teval ms with brief stimulation of the
+first assembly of each sequence (and, with `waves`, Teval ms with input waves).
+frozen=false: only iSTDP₂/eiSTDP are frozen (as in the I→I sweep); frozen=true: all plasticity off.
+ext_scale: external input factors per population (see `sim`). waves: keywords for makeWaves, e.g. (amp=4., sweep=50.).
+Returns (metrics, times_spont, times_evoked, stim_evoked) and, with waves, also (times_wave, waves)."""
+function evaluateNetwork(weights, popmembers; init::InitializationParameters, Teval::Int=50_000, seed::Int=1,
+						 frozen::Bool=false, ext_scale::NamedTuple=(;), waves=nothing, runs=(:spont, :evoked))
+	@unpack Ne, Ni2 = init
+	simp = SimulationParameters(Nspikes=ceil(Int, Teval / 1000 * 100))		# Up to 100 Hz per neuron
+	windows = frozen ? FROZEN : (;)
+	metrics = Dict{String, Any}()
+	Npop = size(popmembers, 2)
+	egroups = [members(popmembers, ii) for ii = 1:Npop]
+	times_sp, times_ev, stim_ev, times_wv, wv = nothing, nothing, nothing, nothing, nothing
+	if :spont in runs
+		Random.seed!(seed + 10_000)
+		times_sp, _ = sim(zeros(4, Npop), copy(weights), popmembers, Teval; init=init, simp=simp, plastic_i2=false,
+						  windows=windows, ext_scale=ext_scale, progress=false)
+		merge!(metrics, spontaneousMetrics(times_sp, popmembers, Teval; Ne=Ne, Ni2=Ni2))
+	end
+	if :evoked in runs
+		Random.seed!(seed + 20_000)
+		stim_ev = makeStimSeq_brief(Teval)
+		times_ev, _ = sim(stim_ev, copy(weights), popmembers, Teval; init=init, simp=simp, plastic_i2=false,
+						  windows=windows, ext_scale=ext_scale, progress=false)
+		metrics["evoked_progress"], metrics["evoked_full"] = evoked_replay(dominant(group_rates(times_ev, egroups, Teval); lowlim=3.), stim_ev)
+	end
+	if !isnothing(waves)
+		Random.seed!(seed + 30_000)
+		wv = makeWaves(Teval; waves...)
+		times_wv, _ = sim(zeros(4, Npop), copy(weights), popmembers, Teval; init=init, simp=simp, plastic_i2=false,
+						  windows=windows, ext_scale=ext_scale, waves=wv, progress=false)
+		merge!(metrics, wave_replay(dominant(group_rates(times_wv, egroups, Teval); lowlim=3.), wv))
+		for (k, v) in pairs(population_rates(times_wv, popmembers, Teval; Ne=Ne, Ni2=Ni2))
+			metrics["wave_" * string(k)] = v
+		end
+	end
 	i2groups = find_i2_groups(weights, popmembers; Ni2=Ni2)
 	for (k, v) in pairs(structure_metrics(weights, popmembers, i2groups; Ne=Ne, Ni2=Ni2))
 		metrics[string(k)] = v
 	end
-	for (k, v) in pairs(population_rates(times_sp, popmembers, Teval; Ne=Ne, Ni2=Ni2))
-		metrics[string(k)] = v
-	end
-	return metrics, times_sp, times_ev, stim_ev
+	isnothing(waves) && return metrics, times_sp, times_ev, stim_ev
+	return metrics, times_sp, times_ev, stim_ev, times_wv, wv
 end
