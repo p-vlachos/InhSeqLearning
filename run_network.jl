@@ -12,8 +12,10 @@ using Random
 #   JII12=30 JII2=20 JI2I1=10 JII=16.2 SEED=1 julia --project=. run_network.jl
 # I→I strengths not given keep the defaults of InitializationParameters()
 # Optional: plasticity windows per rule during training (always / never / training / after / stim / rest; see `sim`),
-#   VSTDP (E→E), ISTDP1 (I1→E), ISTDP2 (I2→E), EISTDP (E→I2); EVAL_FROZEN=true freezes all plasticity during evaluation.
-#   They appear in the parameters (and the file name) only when set.
+#   VSTDP (E→E), ISTDP1 (I1→E), ISTDP2 (I2→E), EISTDP (E→I2), ISTDP12 (I1→I2), ISTDP22 (I2→I2; the last two are off
+#   by default); EVAL_FROZEN=true freezes all plasticity during evaluation.
+#   I→I rule parameters: ETA_I12 (pA), R0_I2 (target I2 rate, Hz), ETA_I22 (pA), ASYM_I22 (true / false).
+#   All of these appear in the parameters (and the file name) only when set.
 parse_float(key, default) = parse(Float64, get(ENV, key, string(default)))
 parse_int(key, default) = parse(Int, get(ENV, key, string(default)))
 
@@ -27,29 +29,37 @@ env_params = Dict{String, Any}(
         "T"           => parse_int("T", 1_500_000),                # Training: stimulation, then spontaneous activity (ms)
         "Teval"       => parse_int("TEVAL", 50_000),               # Each evaluation run (spontaneous / evoked; ms)
 )
-window_keys = ("VSTDP" => :vstdp, "ISTDP1" => :istdp1, "ISTDP2" => :istdp2, "EISTDP" => :eistdp)
+window_keys = ("VSTDP" => :vstdp, "ISTDP1" => :istdp1, "ISTDP2" => :istdp2, "EISTDP" => :eistdp, "ISTDP12" => :istdp12, "ISTDP22" => :istdp22)
 windows = NamedTuple(rule => Symbol(ENV[key]) for (key, rule) in window_keys if haskey(ENV, key))
 for (key, rule) in window_keys
     haskey(ENV, key) && (env_params[lowercase(key)] = ENV[key])
 end
+plast_keys = ("ETA_I12" => "eta_i12", "R0_I2" => "r0_i2", "ETA_I22" => "eta_i22", "ASYM_I22" => "asym_i22")
+for (key, name) in plast_keys
+    haskey(ENV, key) && (env_params[name] = (name == "asym_i22") ? parse(Bool, ENV[key]) : parse(Float64, ENV[key]))
+end
+pd = PlasticityParameters()
+plast = PlasticityParameters(eta_i12=get(env_params, "eta_i12", pd.eta_i12), r0_i2=get(env_params, "r0_i2", pd.r0_i2 * 1000) / 1000,
+                             eta_i22=get(env_params, "eta_i22", pd.eta_i22), asym_i22=get(env_params, "asym_i22", pd.asym_i22))
 eval_frozen = lowercase(get(ENV, "EVAL_FROZEN", "false")) in ("true", "1", "yes")
 haskey(ENV, "EVAL_FROZEN") && (env_params["eval_frozen"] = eval_frozen)
 descr = get(ENV, "DESCR", "ii_sweep")
 random_seed, T, Teval = env_params["random_seed"], env_params["T"], env_params["Teval"]
 init = InitializationParameters(jii=env_params["jii"], jii12=env_params["jii12"], jii2=env_params["jii2"], ji2i1=env_params["ji2i1"])
 
-@info "InhSeq simulation '$descr'" random_seed T Teval init.jii init.jii12 init.jii2 init.ji2i1 windows eval_frozen
+@info "InhSeq simulation '$descr'" random_seed T Teval init.jii init.jii12 init.jii2 init.ji2i1 windows eval_frozen plast.eta_i12 plast.r0_i2 plast.eta_i22 plast.asym_i22
 
 # --- Training ---
 t_start = time()
 Random.seed!(random_seed)
 stim = makeStimSeq(5, 20, seq_len=4)
 # Spike times are not stored during training (Nspikes=1): ~1.3 GB per run instead of several GB
-_, weights, popmembers, weightsEE, weightsIE, weightsEI = simnew(stim, T; init=init, simp=SimulationParameters(Nspikes=1), windows=windows, progress=false)
+_, weights, popmembers, weightsEE, weightsIE, weightsEI = simnew(stim, T; init=init, simp=SimulationParameters(Nspikes=1), windows=windows, plast=plast, progress=false)
 @info "Training finished in $(round((time() - t_start) / 60, digits=1)) min"
 
 # --- Evaluation (spontaneous + evoked; iSTDP₂/eiSTDP frozen, or all plasticity with EVAL_FROZEN=true) ---
 metrics, times_sp, times_ev, stim_ev = evaluateNetwork(weights, popmembers; init=init, Teval=Teval, seed=random_seed, frozen=eval_frozen)
+merge!(metrics, structure_summary(weights, popmembers; Ne=init.Ne, Ni2=init.Ni2))     # Assembly-level mean weights (incl. I→I)
 @info "Q = $(round(metrics["Q"], digits=3)), Q (3 Hz) = $(round(metrics["Q_thr3"], digits=3)), evoked replay = $(round(metrics["evoked_progress"], digits=3))"
 
 # --- Save ---

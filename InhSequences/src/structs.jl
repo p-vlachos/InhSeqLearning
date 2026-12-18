@@ -56,6 +56,10 @@ end
 	jiemax::Float64 = 4. 	# Maximum E➡I2 strength (pF)
 	jei2min::Float64 = .001	# Minimum I2➡E strength (pF)
 	jei2max::Float64 = 243. # Maximum I2➡E strength (pF)
+	jii12min::Float64 = 1. 	# Minimum I1➡I2 strength (pF; iSTDP₁₂)
+	jii12max::Float64 = 100.# Maximum I1➡I2 strength (pF; iSTDP₁₂)
+	jii2min::Float64 = 1. 	# Minimum I2➡I2 strength (pF; iSTDP₂₂)
+	jii2max::Float64 = 200. # Maximum I2➡I2 strength (pF; iSTDP₂₂)
 end
 
 @with_kw struct PlasticityParameters
@@ -80,6 +84,12 @@ end
 	tau_ie::Float64 = 50.		# eiSTDP time constant (ms)
 	eta_ie::Float64 = .0015  	# eiSTDP learning rate (pA)
 	Adep_ie::Float64 = .12	    # Amplitude of depression (kHz*ms; NOTE: then it has no unit (?))
+	# --- iSTDP₁₂ (I1➡I2): symmetric Hebbian with a target I2 rate, as iSTDP₁ (same trace, width tauy) ---
+	eta_i12::Float64 = .1		# iSTDP₁₂ learning rate (pA)
+	r0_i2::Float64 = .001		# Target I2 rate (kHz)
+	# --- iSTDP₂₂ (I2➡I2): anti-Hebbian (same trace, width tauy), no rate target; summed input per I2 cell kept constant ---
+	eta_i22::Float64 = .1		# iSTDP₂₂ learning rate (pA)
+	asym_i22::Bool = false		# false: symmetric (near-coincident spikes depress); true: asymmetric (pre→post depresses, post→pre potentiates)
 end
 
 @with_kw struct SimulationParameters

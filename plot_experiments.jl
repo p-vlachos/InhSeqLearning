@@ -125,4 +125,58 @@ if !isempty(runs)
     save(joinpath(fig_folder, "spont_stdp.png"), fig, px_per_unit=2)
     @info "spont_stdp.png ($(length(runs)) runs)"
 end
+
+# --- I→I plasticity on the trained network: measures over time; color = one parameter, line style = another ---
+runs = loadFolder("ii_stdp_spont")
+ii_measures = [("Q", "Q (spontaneous)"), ("evoked_progress", "Evoked replay"), ("rate_I2", "I₂ rate, spontaneous (Hz)"),
+               ("I1I2_mean", "I₁→I₂ mean (pF)"), ("I2I2_own", "I₂→I₂ within an I₂ group (pF)"), ("I2I2_other", "I₂→I₂ between sequences (pF)")]
+styles = [:solid, :dash, :dot]
+for (name, sel, colkey, collabel, stykey, stylabel, title) in (
+        ("ii_stdp_spont_i1i2", r -> r["rule"] == "istdp12", "r0_i2", v -> "target $(v) Hz", "eta_i12", v -> "η $(v)",
+         "I₁→I₂ plasticity (Hebbian, target I₂ rate) on the trained network"),
+        ("ii_stdp_spont_i2i2", r -> occursin("istdp22", r["rule"]), "eta_i22", v -> "η $(v)", "asym_i22",
+         v -> (v == "true") ? "asymmetric" : "symmetric", "I₂→I₂ plasticity (anti-Hebbian) on the trained network; gray: with I₁→I₂ (η 0.1, 1 Hz)"))
+    local rs = filter(sel, runs)
+    isempty(rs) && continue
+    colvals = sort(unique(r[colkey] for r in rs if !occursin(",", r["rule"]) && !occursin("+", r["rule"])))
+    stylevals = sort(unique(string(r[stykey]) for r in rs))
+    local fig = Figure(size=(1300, 720))
+    for (n, (key, label)) in enumerate(ii_measures)
+        ax = Axis(fig[cld(n, 3), mod1(n, 3)], title=label, xlabel=(n > 3) ? "Spontaneous activity with plasticity (s)" : "")
+        for r in rs
+            haskey(r, key) || continue
+            combo = occursin("+", r["rule"]) || occursin(",", r["rule"])
+            c = combo ? :gray50 : (c1, c2, c3, c4)[findfirst(==(r[colkey]), colvals)]
+            ls = styles[findfirst(==(string(r[stykey])), stylevals)]
+            lines!(ax, r["t_spont_s"], r[key], color=c, linestyle=ls, linewidth=2)
+        end
+        (key == "Q") && hlines!(ax, [1/19], color=:gray60, linestyle=:dash, linewidth=1)
+    end
+    leg = [LineElement(color=c, linewidth=2) for c in (c1, c2, c3, c4)[1:length(colvals)]]
+    append!(leg, [LineElement(color=:gray30, linestyle=s, linewidth=2) for s in styles[1:length(stylevals)]])
+    Legend(fig[1:2, 4], leg, vcat(collabel.(colvals), stylabel.(stylevals)), framevisible=false, labelsize=12)
+    Label(fig[0, :], title, fontsize=15, color=c_text)
+    save(joinpath(fig_folder, "$name.png"), fig, px_per_unit=2)
+    @info "$name.png ($(length(rs)) runs)"
+end
+
+# --- I→I plasticity during training: one dot per condition ---
+runs = loadFolder("ii_stdp_train")
+if !isempty(runs)
+    cond(r) = join(filter(!isempty, [(r["istdp12"] == "never") ? "" : "I₁→I₂ $(r["istdp12"]), $(r["r0_i2"]) Hz",
+                                     (r["istdp22"] == "never") ? "" : "I₂→I₂ $(r["istdp22"]), " * ((r["asym_i22"] == "true") ? "asym" : "sym")]), " + ")
+    runs = sort(runs, by=cond)
+    labels = unique(cond.(runs))
+    fig = Figure(size=(1300, 480))
+    for (n, (key, label)) in enumerate((("Q", "Q (spontaneous)"), ("evoked_progress", "Evoked replay"), ("rate_I2", "I₂ rate (Hz)"), ("I1I2_mean", "I₁→I₂ mean (pF)")))
+        ax = Axis(fig[1, n], title=label, xticks=(1:length(labels), labels), xticklabelrotation=π/4)
+        for r in runs
+            haskey(r, key) && scatter!(ax, [findfirst(==(cond(r)), labels)], [r[key]], color=c1, markersize=10, strokecolor=:white, strokewidth=2)
+        end
+        (key == "Q") && hlines!(ax, [1/19], color=:gray60, linestyle=:dash, linewidth=1)
+    end
+    Label(fig[0, :], "I→I plasticity during training (evaluation fully frozen; best I→I setting without it: Q ≈ 0.37)", fontsize=15, color=c_text)
+    save(joinpath(fig_folder, "ii_stdp_train.png"), fig, px_per_unit=2)
+    @info "ii_stdp_train.png ($(length(runs)) runs)"
+end
 @info "Figures in $fig_folder"

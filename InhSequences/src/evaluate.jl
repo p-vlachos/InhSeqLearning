@@ -132,7 +132,7 @@ function population_rates(times, popmembers, T; Ne::Int, Ni2::Int)
 end
 
 # All plasticity rules (and their normalizations) off: the weights stay exactly as they are
-const FROZEN = (vstdp=:never, istdp1=:never, istdp2=:never, eistdp=:never)
+const FROZEN = (vstdp=:never, istdp1=:never, istdp2=:never, eistdp=:never, istdp12=:never, istdp22=:never)
 
 """Q, p_seq, DD (thesis measure; *_thr3: only assemblies above 3 Hz count as active) and population rates
 of a spontaneous-activity run."""
@@ -221,8 +221,14 @@ function structure_summary(weights, popmembers; Ne::Int, Ni2::Int, seq_len=4)
 		push!(get!(acc, "EI2_" * (r == "prev" ? "other" : r), Float64[]), mw(asm[i], grp[:, j]))
 		push!(get!(acc, "I2E_" * r, Float64[]), mw(grp[:, i], asm[j]))
 	end
-	out = Dict{String, Any}(k => mean(v) for (k, v) in acc)
+	# I→I: I₁➡I₂ mean; I₂➡I₂ within an I₂ group, between groups of the same sequence, and of different sequences
+	for i = 1:Npop, j = 1:Npop
+		r = (i == j) ? "own" : (cld(i, seq_len) == cld(j, seq_len)) ? "seq" : "other"
+		push!(get!(acc, "I2I2_" * r, Float64[]), mw(grp[:, i], grp[:, j]))
+	end
+	out = Dict{String, Any}(k => mean(filter(!isnan, v)) for (k, v) in acc)
 	out["I1E_mean"] = mean(mw(I1, asm[j]) for j = 1:Npop)
+	out["I1I2_mean"] = mw(I1, (Ncells-Ni2+1):Ncells)
 	return out
 end
 

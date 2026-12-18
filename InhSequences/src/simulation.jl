@@ -51,7 +51,8 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 	#      :always   whole run                          :never    frozen (its synaptic normalization is off as well)
 	#      :training before the end of the last stimulus  :after    after the end of the last stimulus
 	#      :stim     while any stimulus is on            :rest     between stimuli (no stimulus on, before the end of the last one)
-	#      Defaults: vstdp=:always, istdp1=:always, istdp2=:training, eistdp=:training (the standard model)
+	#      Defaults: vstdp=:always, istdp1=:always, istdp2=:training, eistdp=:training (the standard model),
+	#      istdp12=:never (I₁➡I₂, Hebbian with target I₂ rate), istdp22=:never (I₂➡I₂, anti-Hebbian)
 	#  ext_scale: factors on the external Poisson rate of each population, e.g. (E=0.9, I1=1.2, I2=1.)
 	#  waves: transient extra external input, a vector of (t0, sigma, amp, sweep, target) named tuples
 	#      Each cell of `target` (:E, :I1, :I2, :I or :all) receives amp × exp(-(t - t0 - delay)² / 2σ²) extra rate (kHz),
@@ -61,10 +62,10 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 	@info "Setting up parameters..."
 	# Plasticity windows
 	modes = (:always, :never, :training, :after, :stim, :rest)
-	win = merge((vstdp=:always, istdp1=:always, istdp2=:training, eistdp=:training), windows)
+	win = merge((vstdp=:always, istdp1=:always, istdp2=:training, eistdp=:training, istdp12=:never, istdp22=:never), windows)
 	plastic_i2 || (win = merge(win, (istdp2=:never, eistdp=:never)))
 	for (rule, mode) in pairs(win)
-		(rule in (:vstdp, :istdp1, :istdp2, :eistdp)) || throw(ArgumentError("unknown plasticity rule $rule"))
+		(rule in (:vstdp, :istdp1, :istdp2, :eistdp, :istdp12, :istdp22)) || throw(ArgumentError("unknown plasticity rule $rule"))
 		(mode in modes) || throw(ArgumentError("unknown window $mode for $rule (use one of $modes)"))
 	end
 	scale = merge((E=1., I1=1., I2=1.), ext_scale)
@@ -75,9 +76,9 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 	@unpack taue, taui, vleake, vleaki, deltathe, C, erev, irev = neur
 	@unpack vth0, ath, tauth, vpeak, vre, taurefrac, aw_adapt, bw_adapt, tauw_adapt = neur
 	@unpack tauerise, tauedecay, tauirise, tauidecay, rex, rix, jex, jix = syn
-	@unpack jeemin, jeemax, jeimin, jeimax, jiemin , jiemax, jei2min, jei2max = syn
+	@unpack jeemin, jeemax, jeimin, jeimax, jiemin , jiemax, jei2min, jei2max, jii12min, jii12max, jii2min, jii2max = syn
 	@unpack altd, altp, thetaltd, thetaltp, tauu, tauv, taux = plast
-	@unpack tauy, eta, r0, tau_i, mi, alfa, ilamda, tau_ie, eta_ie, Adep_ie = plast
+	@unpack tauy, eta, r0, tau_i, mi, alfa, ilamda, tau_ie, eta_ie, Adep_ie, eta_i12, r0_i2, eta_i22, asym_i22 = plast
 	@unpack dt, dtnormalize, stdpdelay, Nspikes = simp
 	size(popmembers, 1) == Nmaxmembers || throw(ArgumentError("popmembers must be Nmaxmembers × Npop ($Nmaxmembers × Npop), got $(size(popmembers)); files from older versions may need transposing"))
 
@@ -97,7 +98,8 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 	# E➡I₂ synaptic normalization
 	sumwie0::Vector{Float64} = zeros(Ni2) 					# Initial summed I2 weight, for normalization
 	Nie::Vector{Int64} = zeros(Int, Ni2) 					# Number of E->I₂ inputs, for normalization
-	
+	sumwii20::Vector{Float64} = zeros(Ni2) 					# Initial summed I₂➡I₂ input per I₂ cell (iSTDP₂₂ normalization)
+
 	rx::Vector{Float64} = zeros(Ncells) 							# Rate of external input
 	vth::Vector{Float64} = vth0 * ones(Ncells) 						# Adaptive threshold
 	wadapt::Vector{Float64} = aw_adapt * (vre - vleake) * ones(Ne) 	# Adaptation current
@@ -133,8 +135,11 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 	on_istdp1::Bool = false
 	on_istdp2::Bool = false
 	on_eistdp::Bool = false
+	on_istdp12::Bool = false
+	on_istdp22::Bool = false
 	norm_ee::Bool = (win.vstdp != :never)
 	norm_ie::Bool = (win.eistdp != :never)
+	norm_ii2::Bool = (win.istdp22 != :never)
 	windowOn(mode, t, nstim_on) = (t > stdpdelay) && ((mode == :always) || ((mode == :training) && (t < stim_end)) ||
 		((mode == :after) && (t >= stim_end)) || ((mode == :stim) && (nstim_on > 0)) || ((mode == :rest) && (nstim_on == 0) && (t < stim_end)))
 
@@ -169,6 +174,9 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 				@simd for dd = 1:Ne
 					sumwie0[indx] += weights[dd, cc]
 					(weights[dd, cc] > 0.) && (Nie[indx] += 1)
+				end
+				@simd for dd = (Ncells-Ni2+1):Ncells
+					sumwii20[indx] += weights[dd, cc]
 				end
 			end
 		end
@@ -217,6 +225,8 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 		on_istdp1 = windowOn(win.istdp1, t, nstim_on)
 		on_istdp2 = windowOn(win.istdp2, t, nstim_on)
 		on_eistdp = windowOn(win.eistdp, t, nstim_on)
+		on_istdp12 = windowOn(win.istdp12, t, nstim_on)
+		on_istdp22 = windowOn(win.istdp22, t, nstim_on)
 
 		# Transient input waves (every 1 ms while any wave is within 4σ): extra rate per cell
 		if !isempty(waves) && (mod(tt - 1, iwave) == 0)
@@ -273,6 +283,20 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 						elseif weights[dd, cc] > jiemax
 							weights[dd, cc] = jiemax
 						end
+					end
+				end
+			end
+			for cc = (Ncells-Ni2+1):Ncells		# I₂➡I₂ (iSTDP₂₂ only redistributes the inhibition each I₂ cell receives)
+				norm_ii2 || break
+				indx = cc - Ncells + Ni2
+				sumwie = 0.
+				@simd for dd = (Ncells-Ni2+1):Ncells
+					sumwie += weights[dd, cc]
+				end
+				(sumwie > 0.) || continue
+				@simd for dd = (Ncells-Ni2+1):Ncells
+					if weights[dd, cc] > 0.
+						weights[dd, cc] = clamp((weights[dd, cc] / sumwie) * sumwii20[indx], jii2min, jii2max)
 					end
 				end
 			end
@@ -415,6 +439,49 @@ function sim(stim::Matrix{Float64}, weights::Matrix{Float64}, popmembers::Matrix
 					end
 				end
 			end # End, eiSTDP
+
+			# _____ iSTDP₁₂ (I₁➡I₂): symmetric Hebbian with target I₂ rate r0_i2, as iSTDP₁ _____
+			if spiked[cc] && on_istdp12
+				if cc > (Ncells - Ni2)
+					# I₂ neuron fired, potentiate inputs from I₁ neurons that fired recently
+					for dd = (Ne+1):(Ncells-Ni2)
+						(weights[dd, cc] == 0.) && (continue)
+						weights[dd, cc] += eta_i12 * trace_istdp[dd]
+						(weights[dd, cc] > jii12max) && (weights[dd, cc] = jii12max)
+					end
+				elseif cc > Ne
+					# I₁ neuron fired, modify outputs to I₂ (net depression onto I₂ neurons firing below r0_i2)
+					for dd = (Ncells-Ni2+1):Ncells
+						(weights[cc, dd] == 0.) && (continue)
+						weights[cc, dd] += eta_i12 * (trace_istdp[dd] - 2. * r0_i2 * tauy)
+						if weights[cc, dd] > jii12max
+							weights[cc, dd] = jii12max
+						elseif weights[cc, dd] < jii12min
+							weights[cc, dd] = jii12min
+						end
+					end
+				end
+			end # End, iSTDP₁₂
+
+			# _____ iSTDP₂₂ (I₂➡I₂): anti-Hebbian, no rate target (normalized above) _____
+			if spiked[cc] && on_istdp22 && (cc > (Ncells - Ni2))
+				for dd = (Ncells-Ni2+1):Ncells
+					# cc is postsynaptic, dd fired before (pre→post): depression
+					if weights[dd, cc] != 0.
+						weights[dd, cc] -= eta_i22 * trace_istdp[dd]
+						(weights[dd, cc] < jii2min) && (weights[dd, cc] = jii2min)
+					end
+					# cc is presynaptic, dd fired before (post→pre): depression (symmetric) or potentiation (asymmetric)
+					if weights[cc, dd] != 0.
+						weights[cc, dd] += (asym_i22 ? 1. : -1.) * eta_i22 * trace_istdp[dd]
+						if weights[cc, dd] < jii2min
+							weights[cc, dd] = jii2min
+						elseif weights[cc, dd] > jii2max
+							weights[cc, dd] = jii2max
+						end
+					end
+				end
+			end # End, iSTDP₂₂
 
 			# ___________ vSTDP ___________
 			# vSTDP, LTD component
